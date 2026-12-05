@@ -720,6 +720,14 @@ def fit_flow_baseline(W_train, W_val, device, *, epochs=400, batch_size=256,
 _Z_FLOOR = -30.0
 
 
+def _validate_z_floor(z_floor):
+    """Return ``z_floor`` as a finite, non-positive float."""
+    z_floor = float(z_floor)
+    if not np.isfinite(z_floor) or z_floor > 0.0:
+        raise ValueError(f'z_floor must be finite and <= 0, got {z_floor!r}')
+    return z_floor
+
+
 def _gpd_standardize(X, sig, gam):
     """Forward g_std (CLAUDE.md Sec 3.1), applied to threshold-shifted coords.
 
@@ -875,7 +883,8 @@ def run_cv_gpdflow_likelihood(samples, folds, device, thres, *, epochs=500,
 
 def run_cv_gpdflow_mmd(samples, folds, device, thres, *, epochs=500,
                        samples_multiplier=1,
-                       gamma_clip=0.5, min_tail_count=10, verbose=True, **mmd_kw):
+                       gamma_clip=0.5, min_tail_count=10,
+                       z_floor=_Z_FLOOR, verbose=True, **mmd_kw):
     """5-fold CV for the two-stage MMD-based GPDFlow.
 
     Per fold the Stage-1 univariate GPD is **refit on the fold's training rows
@@ -884,6 +893,8 @@ def run_cv_gpdflow_mmd(samples, folds, device, thres, *, epochs=500,
     to the raw scale.  The raw out-of-fold blocks are kept **separate** (one per
     fold), not concatenated.  No tail-dependence summary is computed here --
     compute ``chi`` / ``omega`` in the notebook from ``samples_simu_2s_folds``.
+    Invalid Stage-1 transforms (``-inf``) are replaced by ``z_floor``; the
+    default preserves the historical value of ``-30``.
 
     Returns a dict with keys: ``models``, ``best_vals``, ``hist``,
     ``dropped_rows_train`` / ``dropped_rows_val`` (per fold),
@@ -892,6 +903,7 @@ def run_cv_gpdflow_mmd(samples, folds, device, thres, *, epochs=500,
     """
     samples = np.asarray(samples, dtype=np.float64)
     thres = np.asarray(thres, dtype=np.float64).reshape(1, -1)
+    z_floor = _validate_z_floor(z_floor)
     dim = samples.shape[1]
 
     models, best_vals, hists = [], [], []
@@ -914,8 +926,8 @@ def run_cv_gpdflow_mmd(samples, folds, device, thres, *, epochs=500,
         dropped_tr.append(int((~keep_tr).sum()))
         dropped_va.append(int((~keep_va).sum()))
 
-        train_2s = np.clip(std_tr[keep_tr], _Z_FLOOR, None).astype(np.float32)
-        val_2s = np.clip(std_va[keep_va], _Z_FLOOR, None).astype(np.float32)
+        train_2s = np.clip(std_tr[keep_tr], z_floor, None).astype(np.float32)
+        val_2s = np.clip(std_va[keep_va], z_floor, None).astype(np.float32)
 
         assert train_2s.shape[1] == dim, (train_2s.shape, dim)
 
@@ -943,7 +955,7 @@ def run_cv_gpdflow_mmd(samples, folds, device, thres, *, epochs=500,
         'uni_sigma_2s_folds': np.vstack(sig_folds),
         'uni_gamma_2s_folds': np.vstack(gam_folds),
         'samples_simu_2s_folds': raw_blocks,
-        'dim_2s': dim,
+        'dim_2s': dim, 'z_floor': z_floor,
     }
 
 
@@ -1068,22 +1080,24 @@ def fit_full_gpdflow_likelihood(samples, device, thres, *, n_eval=10000,
 
 
 def fit_full_gpdflow_mmd(samples, device, thres, *, n_eval=10000, epochs=500,
-                         gamma_clip=0.5, min_tail_count=10, verbose=True,
+                         gamma_clip=0.5, min_tail_count=10,
+                         z_floor=_Z_FLOOR, verbose=True,
                          **mmd_kw):
     """Full-data two-stage MMD GPDFlow fit + ``n_eval`` raw-scale draws.
 
     Stage 1 fits the per-margin GPD on all rows, standardizes them, and keeps
-    the rows with at least one ``Z > 0`` (floored at ``_Z_FLOOR``).  Stage 2
+    the rows with at least one ``Z > 0`` (floored at ``z_floor``).  Stage 2
     fits the flow on those rows.  ``hist`` also gets ``uni_sigma`` /
     ``uni_gamma`` (the stage-1 fit) and ``dropped_rows``.
     """
     samples = np.asarray(samples, dtype=np.float64)
     thres = np.asarray(thres, dtype=np.float64).reshape(1, -1)
+    z_floor = _validate_z_floor(z_floor)
 
     sig, gam = _stage1_gpd_fit(samples, gamma_clip, min_tail_count)
     std = _gpd_standardize(samples, sig, gam)
     keep = np.any(std > 0, axis=1)
-    train_2s = np.clip(std[keep], _Z_FLOOR, None).astype(np.float32)
+    train_2s = np.clip(std[keep], z_floor, None).astype(np.float32)
     if verbose:
         print(f'[mmd] full fit (train {train_2s.shape[0]}/{len(samples)})')
 
@@ -1092,6 +1106,7 @@ def fit_full_gpdflow_mmd(samples, device, thres, *, n_eval=10000, epochs=500,
     )
     h['uni_sigma'], h['uni_gamma'] = sig, gam
     h['dropped_rows'] = int((~keep).sum())
+    h['z_floor'] = z_floor
     # standardized-scale draws (fix_margin)
     ys = _sample_chunked(lambda m: model.sample(m)[1].cpu().numpy(), n_eval)
     draws = _gpd_unstandardize(ys, sig, gam, thres[0])
@@ -1199,17 +1214,25 @@ def simulate_1_mgpd(*, n_samples=1000, dim=25, alpha=1.0, beta=0.0,
     return X
 
 
+def pairwise_chi_per_fold(fold_blocks, p):
+    """Rank-based pairwise-chi matrices with the CV fold axis preserved."""
+    return np.stack([
+        cf.pairwise_chi_from_data(_finite_rows(block), p=p)
+        for block in fold_blocks
+    ], axis=0)
+
+
 def cv_pairwise_chi(fold_blocks, p):
-    """Fold-mean rank-based pairwise-chi matrix from a list of draw blocks.
+    """Fold-mean rank-based pairwise-chi point estimate.
 
     ``fold_blocks`` is a list of raw-scale ``(n_k, dim)`` arrays (one per CV
     fold, e.g. ``run_cv_gpdflow_likelihood(...)['samples_simu_folds']``).  Returns
-    the average over folds of ``cf.pairwise_chi_from_data(block, p=p)`` -- the
-    folds are kept separate because a pool of draws from 5 separately fitted
-    flows is a mixture, not an mGPD.
+    the average of the fold-specific matrices. Use
+    :func:`pairwise_chi_per_fold` for pooled CV RMSE: the error must be squared
+    before averaging over folds and pairs. Raw fold draws are never pooled,
+    because that would form a mixture of separately fitted models.
     """
-    return np.mean([cf.pairwise_chi_from_data(b, p=p) for b in fold_blocks],
-                   axis=0)
+    return pairwise_chi_per_fold(fold_blocks, p).mean(axis=0)
 
 
 _SIM1_MODEL_DEFAULTS = dict(
@@ -1439,8 +1462,11 @@ def summarize_simulation_study_1(results):
         ``{name}_decomp_err`` for ``name`` in ``sigma`` / ``gamma`` / ``chi``.
         ``summary_df`` is a 3-row pandas DataFrame with columns ``mean_est``,
         ``mean_bias``, ``mean_abs_bias``, ``mean_variance``, ``mean_mse``,
-        ``bias2_plus_var``, ``rmse`` (each averaged over margins / pairs;
-        ``bias2_plus_var`` uses ``variance_pop`` so it equals ``mean_mse``).
+        ``bias2_plus_var``, ``rmse``. The scalar ``rmse`` is pooled over Monte
+        Carlo replicates and margins/pairs: ``sqrt(mean_p(mean_r(error**2)))``.
+        The coordinatewise ``*_rmse`` arrays remain per-margin/per-pair Monte
+        Carlo summaries. ``bias2_plus_var`` uses ``variance_pop`` so it equals
+        ``mean_mse``.
     """
     R = np.asarray(results['sigma_hat']).shape[0]
     summary = {}
@@ -1493,29 +1519,30 @@ def summarize_simulation_study_1(results):
 # all four GPDFlow-family models fitted once on the full exceedance set.
 # ---------------------------------------------------------------------------
 
-# Hyperparameters from Simulation_2S_best_config.ipynb.  ``epochs=500`` fixes
-# the cosine-LR ``T_max``; ``stop_at_epoch`` is the median of that notebook's
-# per-fold CV best epochs (lik [104, 80, 68, 112, 96] -> 96;
-# mmd [101, 114, 213, 75, 240] -> 114; par [327, 413, 428, 394, 275] -> 394;
-# bl [51, 50, 44, 71, 44] -> 50).
+# q=0.96 pooled-CV winners from sim2s_nsf_pooled_rmse_v1/best_configs.json.
+# ``epochs=500`` fixes the cosine-LR ``T_max``. ``stop_at_epoch`` is the
+# median of the winning configuration's five CV best epochs.
 _SIM2_LIK_DEFAULTS = dict(
-    epochs=500, stop_at_epoch=96, init_from_gpd=True,
-    num_layers=4, latent_size_factor=3, penalty_lambda=1e4, marg_lambda=30,
+    epochs=500, stop_at_epoch=146, init_from_gpd=True,
+    num_layers=2, latent_size_factor=2, penalty_lambda=1e4, marg_lambda=300,
+    flow_type='nsf', flow_kw=dict(num_bins=7, num_blocks=1, tail_bound=5.0),
     seed=1234,
 )
 _SIM2_MMD_DEFAULTS = dict(
-    epochs=500, stop_at_epoch=114,
+    epochs=500, stop_at_epoch=174,
     warmup_epochs=50, min_delta=1e-3, penalty_lambda=1e4, mmd_lambda=1,
-    mmd_samples_per_face=128, mmd_censor_c=0, mmd_censor_tau=0.1,
-    mmd_indicator_alpha=5, mmd_indicator_rho=3,
+    mmd_samples_per_face=128, mmd_censor_c=0, mmd_censor_tau=0.2,
+    mmd_indicator_alpha=3, mmd_indicator_rho=5,
+    flow_type='nsf', flow_kw=dict(num_bins=3, num_blocks=2, tail_bound=5.0),
     num_layers=4, latent_size_factor=2, seed=1234,
 )
 _SIM2_PAR_DEFAULTS = dict(
-    epochs=500, stop_at_epoch=394, generator='gaussian', seed=1234,
+    epochs=500, stop_at_epoch=487, generator='log_gamma', seed=1234,
 )
 _SIM2_BL_DEFAULTS = dict(
-    epochs=500, stop_at_epoch=50,
-    warmup=20, seed=0, num_layers=6, hidden_mult=4,
+    epochs=500, stop_at_epoch=222,
+    warmup=20, seed=0, num_layers=2, hidden_mult=2,
+    flow_type='nsf', flow_kw=dict(num_bins=3, num_blocks=2, tail_bound=4.0),
 )
 
 
@@ -1952,8 +1979,10 @@ def summarize_simulation_study_2(results, *, chi_true_pairs, marg_q_true,
         ``(summary_df, summary)``.  ``summary_df`` has one row per model
         (``likelihood`` / ``mmd`` / ``parametric`` / ``baseline``) with
         columns ``rmse_chi``, ``tde_chi``, ``rmse_log_marg_q``,
-        ``ljpe_probk``, ``rmsle_probk``, ``rmse_log_maxcomp`` (each averaged
-        over replicates).  ``summary`` additionally holds, per model, the
+        ``ljpe_probk``, ``rmsle_probk``, ``rmse_log_maxcomp``. Every RMSE/RMSLE
+        is pooled over Monte Carlo replicates and the reported pairs, margins,
+        or grid points. TDE and LJPE retain their existing aggregation.
+        ``summary`` additionally holds, per model, the
         full per-round bias/variance/MSE decomposition
         (``{metric}_mean_est`` / ``_bias`` / ``_variance`` /
         ``_variance_pop`` / ``_mse`` / ``_rmse`` / ``_decomp_err``) for
@@ -2004,23 +2033,18 @@ def summarize_simulation_study_2(results, *, chi_true_pairs, marg_q_true,
             model_summary[f'{metric}_decomp_err'] = decomp_err
         summary[name] = model_summary
 
-        rmse_chi_r = np.array([cf.rmse_chi(h, chi_true_pairs) for h in chi_hat_pairs])
         tde_chi_r = np.array([np.mean(np.abs(h - chi_true_pairs)) for h in chi_hat_pairs])
-        rmse_margq_r = np.array([cf.rmse_log_sigma(h, marg_q_true) for h in marg_q_hat])
         ljpe_r = np.array([cf.ljpe(h[probk_mask], prob_k_true[probk_mask])
                            for h in prob_k_hat])
-        rmsle_r = np.array([cf.rmsle_p(h[probk_mask], prob_k_true[probk_mask])
-                            for h in prob_k_hat])
-        rmse_maxcomp_r = np.array([cf.rmse_log_sigma(h, max_comp_true)
-                                   for h in max_comp_hat])
 
         rows[name] = {
-            'rmse_chi': float(rmse_chi_r.mean()),
+            'rmse_chi': cf.rmse_chi(chi_hat_pairs, chi_true_pairs),
             'tde_chi': float(tde_chi_r.mean()),
-            'rmse_log_marg_q': float(rmse_margq_r.mean()),
+            'rmse_log_marg_q': cf.rmse_log_sigma(marg_q_hat, marg_q_true),
             'ljpe_probk': float(ljpe_r.mean()),
-            'rmsle_probk': float(rmsle_r.mean()),
-            'rmse_log_maxcomp': float(rmse_maxcomp_r.mean()),
+            'rmsle_probk': cf.rmsle_p(
+                prob_k_hat[:, probk_mask], prob_k_true[probk_mask]),
+            'rmse_log_maxcomp': cf.rmse_log_sigma(max_comp_hat, max_comp_true),
         }
 
     summary_df = pd.DataFrame.from_dict(rows, orient='index')[

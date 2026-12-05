@@ -2,10 +2,10 @@
 
 Same NSF search spaces, non-tuned settings and coordinate-wise 5-fold-CV sweep
 as tune_threshold_hparams.py, applied to the simulated data of the notebook
-(one-factor Gumbel copula + Burr XII margins, n = 10000, d = 20).  A config is
-scored by
+(one-factor Gumbel copula + Burr XII margins, n = 10000, d = 20). A config is
+scored by pooled CV RMSE over fold-specific estimates and pairs:
 
-    RMSE( fold-mean chi_hat(0.999),  reference chi(0.999) )   over all pairs,
+    sqrt(mean_{fold,pair}((chi_hat[fold,pair] - chi_ref[pair]) ** 2)),
 
 where the reference chi_theo is the rank-based pairwise chi at p = 0.999 of a
 2e6-row Monte-Carlo draw of the copula (notebook cell 5), and chi_hat is
@@ -35,7 +35,8 @@ Q_EVAL = 0.999
 N_SAMPLES = 10000
 N_CHI_TRUTH = 2_000_000
 DIM = 20
-RES_NAME = "sim2s_nsf"
+RES_NAME = "sim2s_nsf_pooled_rmse_v1"
+DATA_CACHE_DIR = tts.DIR_OUT + "sim2s_nsf/"
 
 # --- DGP: as in Simulation_2S_best_config.ipynb (cell 4) ----------------------
 C_BASE = np.array([2.0, 3.0, 2.5, 1.5, 3.0])
@@ -87,7 +88,9 @@ def main():
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print('device:', device)
 
-    samples_origin, chi_theo = load_data(res_dir)
+    # The DGP and reference chi are unchanged. Reuse only those original
+    # arrays; all pooled scores and winners are written to ``res_dir``.
+    samples_origin, chi_theo = load_data(DATA_CACHE_DIR)
     iu = np.triu_indices(samples_origin.shape[1], k=1)
     chi_off = chi_theo[iu]
     print(f'samples_origin {samples_origin.shape} | chi_ref off-diagonal: min {chi_off.min():.3f} '

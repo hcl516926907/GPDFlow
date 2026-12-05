@@ -9,9 +9,10 @@ then the model-specific loss knobs.  tail_bound is fixed (5 for the GPDFlows,
 
 For every threshold level q and model (likelihood GPDFlow, two-stage MMD GPDFlow,
 probit-copula RealNVP, parametric mGPD) a small coordinate-wise grid search over
-the Table 2 search spaces is run with 5-fold CV.  A config is scored by
+the Table 2 search spaces is run with 5-fold CV. A config is scored by pooled
+CV RMSE over fold-specific estimates and pairs:
 
-    RMSE( fold-mean chi_hat(0.98),  empirical chi(0.98) )   over all pairs,
+    sqrt(mean_{fold,pair}((chi_hat[fold,pair] - chi_ref[pair]) ** 2)),
 
 where chi_hat is computed from each fold model's draws at the re-levelled
 cluster-conditional level q_clus = 1 - (1 - 0.98) / p_cluster (as in the notebook).
@@ -41,7 +42,7 @@ import torch
 import Common_Functions as cf
 from cv_utils import (
     make_folds,
-    cv_pairwise_chi,
+    pairwise_chi_per_fold,
     run_cv_gpdflow_likelihood,
     run_cv_gpdflow_mmd,
     run_cv_flow_baseline,
@@ -51,7 +52,8 @@ from cv_utils import (
 Q_EVAL = 0.98
 SIM_MULT = 200
 DIR_OUT = "/home/pgrad2/2448355h/My_PhD_Project/GPDFlow/Data_and_Model/"
-RES_NAME = "threshold_sensitivity_nsf"           # RealNVP results stay in threshold_sensitivity/
+RES_NAME = "threshold_sensitivity_nsf_pooled_rmse_v1"
+RMSE_AGGREGATION = "pooled_folds_pairs_v1"
 FLOW_TYPE = 'nsf'
 NSF_KEYS = ('num_bins', 'num_blocks', 'tail_bound')   # flat in the sweep, nested as flow_kw
 ORIGIN_CACHE = DIR_OUT + "threshold_sensitivity/samples_origin.npy"
@@ -115,11 +117,34 @@ def _load_json(path, default):
     return default
 
 
+def _load_score_cache(path):
+    """Load only records produced with the current pooled-RMSE aggregation."""
+    records = _load_json(path, [])
+    for i, record in enumerate(records):
+        if record.get('rmse_aggregation') != RMSE_AGGREGATION:
+            raise ValueError(
+                f'{path} record {i} has incompatible or missing '
+                f'rmse_aggregation; expected {RMSE_AGGREGATION!r}')
+    return records
+
+
+def _load_best_configs(path):
+    """Load winners only when every entry uses the current aggregation."""
+    best = _load_json(path, {})
+    for q, by_model in best.items():
+        for model, entry in by_model.items():
+            if entry.get('rmse_aggregation') != RMSE_AGGREGATION:
+                raise ValueError(
+                    f'{path}[{q!r}][{model!r}] has incompatible or missing '
+                    f'rmse_aggregation; expected {RMSE_AGGREGATION!r}')
+    return best
+
+
 def _merge_best(path, q, model, entry):
     """Merge one winner into best_configs.json (locked: several q may run at once)."""
     with open(path + '.lock', 'w') as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
-        best = _load_json(path, {})
+        best = _load_best_configs(path)
         best.setdefault(str(q), {})[model] = entry
         tmp = path + '.tmp'
         with open(tmp, 'w') as f:
@@ -130,7 +155,7 @@ def _merge_best(path, q, model, entry):
 
 def score_config(model, cfg, samples, folds, device, thres, q_clus, chi_emp, iu,
                  epochs):
-    """5-fold CV of one config -> (rmse_chi of the fold-mean chi, fold epochs)."""
+    """5-fold CV -> (pooled CV RMSE over folds and pairs, fold epochs)."""
     cfg = _fitter_cfg(model, cfg)
     if model == 'lik':
         cv = run_cv_gpdflow_likelihood(
@@ -160,8 +185,10 @@ def score_config(model, cfg, samples, folds, device, thres, q_clus, chi_emp, iu,
         torch.cuda.empty_cache()
     if min(len(b) for b in blocks) < 100:
         return float('inf'), fold_epochs
-    chi_cv = cv_pairwise_chi(blocks, q_clus)
-    rmse = float(cf.rmse_chi(chi_cv[iu], chi_emp[iu]))
+    chi_folds = pairwise_chi_per_fold(blocks, q_clus)
+    chi_pairs_folds = chi_folds[:, iu[0], iu[1]]
+    chi_pairs_truth = np.asarray(chi_emp)[iu]
+    rmse = cf.rmse_chi(chi_pairs_folds, chi_pairs_truth)
     return (rmse if np.isfinite(rmse) else float('inf')), fold_epochs
 
 
@@ -177,13 +204,13 @@ def tune(q, model, samples_origin, chi_emp, iu, device, res_dir, epochs, q_eval=
           f'p_cluster = {p_cluster:.4f}, q_clus = {q_clus:.4f}', flush=True)
 
     log_path = res_dir + f'tuning/q{q}_{model}.json'
-    log = _load_json(log_path, [])
+    log = _load_score_cache(log_path)
     scored = {_cfg_key(r['cfg']): r for r in log}
 
     def evaluate(cfg):
         key = _cfg_key(cfg)
         if key in scored:
-            return scored[key]['rmse_chi']
+            return scored[key]['pooled_cv_rmse_chi']
         print(f'--- q = {q} | {model} | {cfg}', flush=True)
         t0 = time.time()
         try:
@@ -192,10 +219,12 @@ def tune(q, model, samples_origin, chi_emp, iu, device, res_dir, epochs, q_eval=
         except Exception as e:                       # e.g. degenerate generator
             print(f'    FAILED: {e!r}', flush=True)
             rmse, fold_epochs = float('inf'), []
-        rec = dict(cfg=dict(cfg), rmse_chi=rmse, fold_epochs=fold_epochs,
+        rec = dict(cfg=dict(cfg), pooled_cv_rmse_chi=rmse,
+                   rmse_aggregation=RMSE_AGGREGATION,
+                   fold_epochs=fold_epochs,
                    median_epoch=int(np.median(fold_epochs)) if fold_epochs else None,
                    elapsed_sec=round(time.time() - t0, 1))
-        print(f'    RMSE_chi(CV) = {rmse:.5f}  fold epochs = {fold_epochs}  '
+        print(f'    Pooled CV RMSE_chi = {rmse:.5f}  fold epochs = {fold_epochs}  '
               f'({rec["elapsed_sec"]} s)', flush=True)
         log.append(rec)
         scored[key] = rec
@@ -209,11 +238,14 @@ def tune(q, model, samples_origin, chi_emp, iu, device, res_dir, epochs, q_eval=
         cur[name] = min(grid, key=lambda v: scores[v])   # ties -> earlier value
 
     win = scored[_cfg_key(cur)]
-    print(f'===== q = {q} | {model}: best {cur}  RMSE_chi(CV) = {win["rmse_chi"]:.5f}',
+    print(f'===== q = {q} | {model}: best {cur}  '
+          f'Pooled CV RMSE_chi = {win["pooled_cv_rmse_chi"]:.5f}',
           flush=True)
     _merge_best(res_dir + 'best_configs.json', q, model,
                 dict(cfg=_fitter_cfg(model, cur), median_epoch=win['median_epoch'],
-                     cv_rmse_chi=win['rmse_chi'], fold_epochs=win['fold_epochs']))
+                     pooled_cv_rmse_chi=win['pooled_cv_rmse_chi'],
+                     rmse_aggregation=RMSE_AGGREGATION,
+                     fold_epochs=win['fold_epochs']))
 
 
 def main():

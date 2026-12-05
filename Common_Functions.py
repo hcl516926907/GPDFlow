@@ -345,36 +345,51 @@ def common_threshold_grid(X_ref, n=100, q_lo=0.97, q_hi=0.995):
     return np.linspace(lo, hi, n)
 
 
+def pooled_rmse(hat, truth):
+    """RMSE pooled over every element after NumPy broadcasting."""
+    hat = np.asarray(hat, dtype=float)
+    truth = np.asarray(truth, dtype=float)
+    return float(np.sqrt(np.mean((hat - truth) ** 2)))
+
+
 def rmse_gamma(gamma_hat, gamma_true):
     """
-    Compute RMSE for the shape parameter gamma across d margins.
+    Compute pooled RMSE for the shape parameter gamma.
+
+    ``gamma_hat`` may have shape ``(..., P)``. ``gamma_true`` is broadcast
+    across any leading replicate/fold axes, and every resulting element
+    contributes equally to the pooled MSE. The caller must supply only the
+    intended margins/components.
 
     Args:
-        gamma_hat  (array): estimated shape parameters, length d
-        gamma_true (array): true shape parameters, length d
+        gamma_hat  (array): estimated shape parameters, shape ``(..., P)``
+        gamma_true (array): true shape parameters, broadcastable to ``gamma_hat``
 
     Returns:
         rmse (float)
     """
-    gamma_hat = np.asarray(gamma_hat)
-    gamma_true = np.asarray(gamma_true)
-    return np.sqrt(np.mean((gamma_hat - gamma_true) ** 2))
+    return pooled_rmse(gamma_hat, gamma_true)
 
 
 def rmse_log_sigma(sigma_hat, sigma_true):
     """
-    Compute RMSE for the scale parameter sigma on the log scale across d margins.
+    Compute pooled RMSE for positive scale parameters on the log scale.
+
+    ``sigma_hat`` may have shape ``(..., P)``. ``sigma_true`` is broadcast
+    across any leading replicate/fold axes, and every resulting log-scale
+    error contributes equally to the pooled MSE. The caller must supply only
+    the intended margins/components.
 
     Args:
-        sigma_hat  (array): estimated scale parameters, length d
-        sigma_true (array): true scale parameters, length d
+        sigma_hat  (array): estimated scale parameters, shape ``(..., P)``
+        sigma_true (array): true scale parameters, broadcastable to ``sigma_hat``
 
     Returns:
         rmse (float)
     """
     sigma_hat = np.asarray(sigma_hat, dtype=float)
     sigma_true = np.asarray(sigma_true, dtype=float)
-    return np.sqrt(np.mean((np.log(sigma_hat) - np.log(sigma_true)) ** 2))
+    return pooled_rmse(np.log(sigma_hat), np.log(sigma_true))
 
 
 def tde_chi(chi_hat, chi_true):
@@ -400,21 +415,21 @@ def tde_chi(chi_hat, chi_true):
 
 def rmse_chi(chi_hat, chi_true):
     """
-    RMSE for the upper tail-dependence coefficient chi over all pairs.
+    Pooled RMSE for upper tail-dependence coefficients over supplied pairs.
 
-    RMSE_chi = sqrt((2 / (d*(d-1))) * sum_{j<k} (chi_hat_jk - chi_true_jk)^2)
-             = sqrt(mean((chi_hat - chi_true)^2))  over all pairs
+    ``chi_hat`` may have shape ``(..., P)``. ``chi_true`` is broadcast across
+    any leading replicate/fold axes, and every resulting element contributes
+    equally to the pooled MSE. The caller must extract only the intended
+    upper-triangle pairs before calling this function.
 
     Args:
-        chi_hat  (array): estimated pairwise chi values, length d*(d-1)/2
-        chi_true (array): true pairwise chi values, same length
+        chi_hat  (array): estimated pairwise chi values, shape ``(..., P)``
+        chi_true (array): true pairwise chi values, broadcastable to ``chi_hat``
 
     Returns:
         rmse (float)
     """
-    chi_hat = np.asarray(chi_hat)
-    chi_true = np.asarray(chi_true)
-    return np.sqrt(np.mean((chi_hat - chi_true) ** 2))
+    return pooled_rmse(chi_hat, chi_true)
 
 
 def ljpe(p_hat, p_true, eps=1e-12):
@@ -439,13 +454,16 @@ def ljpe(p_hat, p_true, eps=1e-12):
 
 def rmsle_p(p_hat, p_true, eps=1e-12):
     """
-    Root mean squared log error for exceedance probabilities.
+    Pooled root mean squared log error for exceedance probabilities.
 
-    RMSLE_p = sqrt((1/L) * sum_l (log(max(p_hat_l, eps)) - log(p_true_l))^2)
+    ``p_hat`` may have shape ``(..., P)``. ``p_true`` is broadcast across any
+    leading replicate/fold axes. After flooring and logging, every resulting
+    element contributes equally to the pooled MSE. The caller must supply only
+    valid probability-grid entries.
 
     Args:
-        p_hat  (array): estimated exceedance probabilities, length L
-        p_true (array): true exceedance probabilities, length L
+        p_hat  (array): estimated exceedance probabilities, shape ``(..., P)``
+        p_true (array): true probabilities, broadcastable to ``p_hat``
         eps    (float): numerical floor applied to p_hat before log (default 1e-12)
 
     Returns:
@@ -453,7 +471,7 @@ def rmsle_p(p_hat, p_true, eps=1e-12):
     """
     p_hat = np.asarray(p_hat, dtype=float)
     p_true = np.asarray(p_true, dtype=float)
-    return np.sqrt(np.mean((np.log(np.maximum(p_hat, eps)) - np.log(p_true)) ** 2))
+    return pooled_rmse(np.log(np.maximum(p_hat, eps)), np.log(p_true))
 
 
 def empirical_survival(X, u, sign):
